@@ -1,0 +1,26 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: ruralcare-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ruralcare}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ruralcare_dev_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-ruralcare}
+    ports:
+      - "${POSTGRES_PORT:-5507}:5432"
+    volumes:
+      - ruralcare_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ruralcare} -d ${POSTGRES_DB:-ruralcare}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: ruralcare-redis
+    ports:
+      - "${REDIS_PORT:-6387}:6379"
+
+volumes:
+  ruralcare_pgdata:

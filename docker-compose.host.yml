@@ -1,0 +1,8 @@
+services:
+  postgres:
+    network_mode: host
+    command: ["-p", "${POSTGRES_PORT:-5507}"]
+
+  redis:
+    network_mode: host
+    command: ["--port", "${REDIS_PORT:-6387}"]

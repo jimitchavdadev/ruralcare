@@ -1,0 +1,7 @@
+.env
+*.log
+backend/.venv/
+backend/__pycache__/
+backend/.pytest_cache/
+mobile/.dart_tool/
+mobile/build/
