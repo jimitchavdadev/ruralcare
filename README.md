@@ -227,3 +227,7 @@ cd ../mobile && flutter test
 1. Branch from `dev` (`git checkout -b feat/<topic>`).
 2. Keep FastAPI and Dart modules concise (`<=200` lines).
 3. Run `pytest` (and `flutter test` where Flutter is installed) before opening a pull request.
+
+## License
+
+Copyright 2026 Jimit Chavda. Licensed under the [Apache License, Version 2.0](LICENSE).
