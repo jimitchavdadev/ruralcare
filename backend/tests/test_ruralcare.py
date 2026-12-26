@@ -1,3 +1,4 @@
+import uuid
 from fastapi.testclient import TestClient
 from app.main import app, seed_if_empty
 from app.models import SessionLocal
@@ -16,13 +17,14 @@ def test_health_and_clinic_dashboard():
     dash = client.get("/api/clinics/clinic-north/dashboard")
     assert dash.status_code == 200
     assert dash.json()["lowStockCount"] >= 1
+    assert client.get("/api/clinics/unknown-clinic/dashboard").status_code == 404
 
 
 def test_offline_sync_conflict_detection_and_resolution():
-    # Create offline patient
+    pat_id = f"pat-offline-{uuid.uuid4().hex[:8]}"
     push1 = client.post("/api/sync/push", json={
         "patients": [{
-            "id": "pat-offline-1",
+            "id": pat_id,
             "clinic_id": "clinic-north",
             "full_name": "Meera Singh",
             "age": 42,
@@ -36,7 +38,7 @@ def test_offline_sync_conflict_detection_and_resolution():
     # Push with stale base_version=0 -> conflict recorded
     push_stale = client.post("/api/sync/push", json={
         "patients": [{
-            "id": "pat-offline-1",
+            "id": pat_id,
             "clinic_id": "clinic-north",
             "full_name": "Meera Singh",
             "age": 42,
@@ -48,13 +50,28 @@ def test_offline_sync_conflict_detection_and_resolution():
     conflicts = push_stale.json()["conflicts"]
     assert len(conflicts) == 1
 
-    # Resolve conflict with ACCEPT_CLIENT
     resolve = client.post(f"/api/sync/conflicts/{conflicts[0]['conflictId']}/resolve", json={"strategy": "ACCEPT_CLIENT"})
     assert resolve.status_code == 200
     assert resolve.json()["resolution"] == "ACCEPT_CLIENT"
 
+    # Validation & FK checks
+    assert client.post("/api/sync/push", json={
+        "patients": [{"id": "pat-bad", "clinic_id": "clinic-north", "full_name": "X", "age": -5, "symptoms": "None", "base_version": 0}]
+    }).status_code == 422
+    assert client.post("/api/sync/push", json={
+        "patients": [{"id": f"pat-{uuid.uuid4().hex[:6]}", "clinic_id": "no-such-clinic", "full_name": "Valid Name", "age": 30, "symptoms": "Fever", "base_version": 0}]
+    }).status_code == 404
 
-def test_referral_and_webrtc_signaling():
+
+def test_referral_medicine_and_webrtc_signaling():
+    assert client.post("/api/referrals", json={
+        "patient_id": "nonexistent-pat",
+        "from_clinic_id": "clinic-north",
+        "to_hospital_id": "hosp-central",
+        "urgency": "URGENT",
+        "clinical_summary": "Missing patient check",
+    }).status_code == 404
+
     ref = client.post("/api/referrals", json={
         "patient_id": "pat-rural-1",
         "from_clinic_id": "clinic-north",
@@ -68,6 +85,12 @@ def test_referral_and_webrtc_signaling():
     upd = client.patch(f"/api/referrals/{ref_id}/status", json={"status": "ACCEPTED"})
     assert upd.status_code == 200
     assert upd.json()["status"] == "ACCEPTED"
+    assert client.patch(f"/api/referrals/{ref_id}/status", json={"status": "BOGUS"}).status_code == 422
+
+    assert client.patch("/api/medicines/med-1", json={"quantity": -1}).status_code == 422
+    med_upd = client.patch("/api/medicines/med-1", json={"quantity": 18})
+    assert med_upd.status_code == 200
+    assert med_upd.json()["quantity"] == 18
 
     with client.websocket_connect("/ws/teleconsult/room-101") as ws1:
         with client.websocket_connect("/ws/teleconsult/room-101") as ws2:

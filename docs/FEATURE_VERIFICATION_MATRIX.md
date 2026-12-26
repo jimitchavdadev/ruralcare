@@ -1,0 +1,10 @@
+# Feature Verification Matrix — RuralCare
+
+| Feature | Requirement | UI | Backend | Database | Tests | Verification | Result | Evidence | Remediation |
+|---|---|---|---|---|---|---|---|---|---|
+| Health & Clinic Dashboard | Probe Postgres + Redis; return clinic patients, referrals, low stock, conflicts | `clinic_home_screen.dart` (static) | `GET /api/health`, `GET /api/clinics/{id}/dashboard` | `Clinic`, `Patient`, `Referral`, `MedicineStock`, `SyncConflict` | `test_ruralcare.py` | Live `200` + `404` unknown clinic | Pass | `pytest` | Scoped `unresolvedConflicts` to clinic patients |
+| Offline Batch Sync & Conflicts | Push patient records, detect version conflict, resolve (`KEEP_SERVER`/`ACCEPT_CLIENT`) | `sync_engine.dart` (static) | `POST /api/sync/push`, `POST /api/sync/conflicts/{id}/resolve` | `Patient`, `SyncConflict` | `test_ruralcare.py` | Live sync, conflict creation, `ACCEPT_CLIENT`, `422`/`404` validation | Pass | `pytest` | Added `Field` bounds, `Literal` strategy, clinic FK check, unique test ID |
+| Referrals | Create & transition clinic-to-hospital referrals | `clinic_home_screen.dart` (static) | `POST /api/referrals`, `PATCH /api/referrals/{id}/status` | `Referral` | `test_ruralcare.py` | Live create + `ACCEPTED` + `404` missing patient + `422` bad status | Pass | `pytest` | Added FK checks & `Literal` status/urgency |
+| Medicine Stock | List & update clinic medicine quantities | `clinic_home_screen.dart` (static) | `GET /api/medicines`, `PATCH /api/medicines/{id}` | `MedicineStock` | `test_ruralcare.py` | Live update `18` + `422` negative quantity | Pass | `pytest` | Added `ge=0` bound on `quantity` |
+| WebRTC Signaling | Relay SDP/ICE over WebSocket + Redis peer count | `clinic_home_screen.dart` (static) | `WS /ws/teleconsult/{room_id}` | Redis | `test_ruralcare.py` | Live 2-peer WebSocket offer relay | Pass | `pytest` | — |
+| Flutter Mobile App | Offline Drift SQLite UI & `flutter_test` | `mobile/lib/*` | — | Drift SQLite | `sync_conflict_test.dart` | Not executed (`flutter` CLI unavailable on host) | Not Verified (Env) | — | Documented limitation |
