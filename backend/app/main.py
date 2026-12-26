@@ -1,31 +1,14 @@
-import json
-import os
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
 
-import redis
-from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel
+from fastapi import Depends, FastAPI, HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from .models import Base, Clinic, MedicineStock, Patient, Referral, SessionLocal, SyncConflict, engine
-
-Base.metadata.create_all(bind=engine)
-
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6387/0")
-redis_client = redis.Redis.from_url(REDIS_URL, decode_responses=True)
-
-app = FastAPI(title="RuralCare Network API", version="1.0.0")
-
-
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+from .routes_sync import get_db, redis_client, router as sync_router
+from .schemas import ReferralCreate, ReferralStatusUpdate, StockUpdate
 
 
 def seed_if_empty(db: Session) -> None:
@@ -45,43 +28,16 @@ def seed_if_empty(db: Session) -> None:
     db.commit()
 
 
-@app.on_event("startup")
-def on_startup():
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    Base.metadata.create_all(bind=engine)
     with SessionLocal() as db:
         seed_if_empty(db)
+    yield
 
 
-class PatientSyncItem(BaseModel):
-    id: str
-    clinic_id: str
-    full_name: str
-    age: int
-    symptoms: str
-    base_version: int = 0
-
-
-class SyncPushRequest(BaseModel):
-    patients: List[PatientSyncItem] = []
-
-
-class ResolveConflictRequest(BaseModel):
-    strategy: str  # KEEP_SERVER | ACCEPT_CLIENT
-
-
-class ReferralCreate(BaseModel):
-    patient_id: str
-    from_clinic_id: str
-    to_hospital_id: str
-    urgency: str
-    clinical_summary: str
-
-
-class ReferralStatusUpdate(BaseModel):
-    status: str
-
-
-class StockUpdate(BaseModel):
-    quantity: int
+app = FastAPI(title="RuralCare Network API", version="1.0.0", lifespan=lifespan)
+app.include_router(sync_router)
 
 
 @app.get("/api/health")
@@ -97,12 +53,16 @@ def clinic_dashboard(clinic_id: str, db: Session = Depends(get_db)):
     if not clinic:
         raise HTTPException(status_code=404, detail="Clinic not found")
     patients = db.query(Patient).filter(Patient.clinic_id == clinic_id).all()
+    patient_ids = {p.id for p in patients}
     referrals = db.query(Referral).filter(
         (Referral.from_clinic_id == clinic_id) | (Referral.to_hospital_id == clinic_id)
     ).all()
     medicines = db.query(MedicineStock).filter(MedicineStock.clinic_id == clinic_id).all()
     low_stock = [m for m in medicines if m.quantity <= m.reorder_level]
-    conflicts = db.query(SyncConflict).filter(SyncConflict.resolution == "UNRESOLVED").all()
+    conflicts = [
+        c for c in db.query(SyncConflict).filter(SyncConflict.resolution == "UNRESOLVED").all()
+        if c.entity_id in patient_ids
+    ]
     return {
         "clinic": {"id": clinic.id, "name": clinic.name, "kind": clinic.kind},
         "patientCount": len(patients),
@@ -114,87 +74,21 @@ def clinic_dashboard(clinic_id: str, db: Session = Depends(get_db)):
     }
 
 
-@app.post("/api/sync/push")
-def sync_push(payload: SyncPushRequest, db: Session = Depends(get_db)):
-    synced = []
-    conflicts = []
-    now = datetime.now(timezone.utc)
-
-    for item in payload.patients:
-        existing = db.query(Patient).filter(Patient.id == item.id).first()
-        if not existing:
-            pat = Patient(
-                id=item.id,
-                clinic_id=item.clinic_id,
-                full_name=item.full_name,
-                age=item.age,
-                symptoms=item.symptoms,
-                version=1,
-                updated_at=now,
-            )
-            db.add(pat)
-            synced.append({"id": pat.id, "version": 1})
-        elif existing.version == item.base_version:
-            existing.full_name = item.full_name
-            existing.age = item.age
-            existing.symptoms = item.symptoms
-            existing.version += 1
-            existing.updated_at = now
-            synced.append({"id": existing.id, "version": existing.version})
-        else:
-            conflict = SyncConflict(
-                id=f"conf-{uuid.uuid4().hex[:8]}",
-                entity_type="PATIENT",
-                entity_id=existing.id,
-                server_version=existing.version,
-                client_base_version=item.base_version,
-                client_payload=json.dumps(item.model_dump()),
-                resolution="UNRESOLVED",
-            )
-            db.add(conflict)
-            conflicts.append({
-                "conflictId": conflict.id,
-                "entityId": existing.id,
-                "serverVersion": existing.version,
-                "clientBaseVersion": item.base_version,
-            })
-
-    db.commit()
-    return {"synced": synced, "conflicts": conflicts}
-
-
-@app.post("/api/sync/conflicts/{conflict_id}/resolve")
-def resolve_conflict(conflict_id: str, req: ResolveConflictRequest, db: Session = Depends(get_db)):
-    if req.strategy not in ("KEEP_SERVER", "ACCEPT_CLIENT"):
-        raise HTTPException(status_code=400, detail="Strategy must be KEEP_SERVER or ACCEPT_CLIENT")
-    conflict = db.query(SyncConflict).filter(SyncConflict.id == conflict_id).first()
-    if not conflict:
-        raise HTTPException(status_code=404, detail="Conflict not found")
-
-    if req.strategy == "ACCEPT_CLIENT":
-        data = json.loads(conflict.client_payload)
-        pat = db.query(Patient).filter(Patient.id == conflict.entity_id).first()
-        if pat:
-            pat.full_name = data["full_name"]
-            pat.age = data["age"]
-            pat.symptoms = data["symptoms"]
-            pat.version += 1
-            pat.updated_at = datetime.now(timezone.utc)
-
-    conflict.resolution = req.strategy
-    db.commit()
-    return {"id": conflict.id, "resolution": conflict.resolution}
-
-
 @app.post("/api/referrals", status_code=201)
 def create_referral(req: ReferralCreate, db: Session = Depends(get_db)):
+    if not db.query(Patient).filter(Patient.id == req.patient_id).first():
+        raise HTTPException(status_code=404, detail="Patient not found")
+    if not db.query(Clinic).filter(Clinic.id == req.from_clinic_id).first():
+        raise HTTPException(status_code=404, detail="Source clinic not found")
+    if not db.query(Clinic).filter(Clinic.id == req.to_hospital_id).first():
+        raise HTTPException(status_code=404, detail="Target hospital not found")
     ref = Referral(
         id=f"ref-{uuid.uuid4().hex[:8]}",
         patient_id=req.patient_id,
         from_clinic_id=req.from_clinic_id,
         to_hospital_id=req.to_hospital_id,
         urgency=req.urgency,
-        clinical_summary=req.clinical_summary,
+        clinical_summary=req.clinical_summary.strip(),
         status="PENDING",
     )
     db.add(ref)
@@ -229,24 +123,3 @@ def update_medicine(med_id: str, req: StockUpdate, db: Session = Depends(get_db)
     med.updated_at = datetime.now(timezone.utc)
     db.commit()
     return {"id": med.id, "quantity": med.quantity}
-
-
-active_rooms: Dict[str, List[WebSocket]] = {}
-
-
-@app.websocket("/ws/teleconsult/{room_id}")
-async def teleconsult_signaling(websocket: WebSocket, room_id: str):
-    await websocket.accept()
-    peers = active_rooms.setdefault(room_id, [])
-    peers.append(websocket)
-    redis_client.set(f"teleconsult:room:{room_id}:peers", len(peers), ex=3600)
-    try:
-        while True:
-            msg = await websocket.receive_text()
-            for peer in list(peers):
-                if peer is not websocket:
-                    await peer.send_text(msg)
-    except WebSocketDisconnect:
-        if websocket in peers:
-            peers.remove(websocket)
-        redis_client.set(f"teleconsult:room:{room_id}:peers", len(peers), ex=3600)
